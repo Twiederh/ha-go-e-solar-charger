@@ -159,7 +159,7 @@ class TeslaChargingController:
         except (TypeError, ValueError):
             return None
 
-    async def _set_tesla_switch(self, on: bool) -> None:
+    async def _set_tesla_switch(self, on: bool) -> bool:
         try:
             await self.hass.services.async_call(
                 "switch",
@@ -174,6 +174,8 @@ class TeslaChargingController:
                 "einschalten" if on else "ausschalten",
                 exc,
             )
+            return False
+        return True
 
     async def async_evaluate(self) -> None:
         if not self._configured:
@@ -243,13 +245,17 @@ class TeslaChargingController:
         change."""
         await self.async_evaluate()
 
-    async def async_force_charge(self, on: bool) -> None:
+    async def async_force_charge(self, on: bool) -> bool:
         """Exclusive-control channel used by the cheap-grid-charging
         controller while it suppresses this controller's own PV/export-
         based gating (see set_suppressor above) - bypasses that
-        suppression entirely, since this call *is* the suppressor acting."""
+        suppression entirely, since this call *is* the suppressor acting.
+        Returns False if the switch could not be operated."""
         if on != self._last_applied:
-            await self._set_tesla_switch(on)
+            if not await self._set_tesla_switch(on):
+                self.status_text = "Schalter nicht erreichbar, versuche es weiter"
+                async_dispatcher_send(self.hass, self.signal)
+                return False
             self._last_applied = on
             self._last_applied_at = time.monotonic()
         self.status_text = (
@@ -258,3 +264,4 @@ class TeslaChargingController:
             else "Pausiert (Guenstigstrom-Fenster)"
         )
         async_dispatcher_send(self.hass, self.signal)
+        return True

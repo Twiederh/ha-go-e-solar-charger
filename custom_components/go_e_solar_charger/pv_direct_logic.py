@@ -79,9 +79,18 @@ being computed and shown while the car silently never resumed charging.
 pv_direct_controller.py now also re-sends frc=On whenever car_actually_
 charging is confirmed False, on the same footing as its periodic amp/psm
 re-assert (see there for the exact rate-limiting).
+
+Only PV surplus counts: whatever the Powerwall is discharging is subtracted.
+Its discharge otherwise keeps the grid reading at 0 W while the car charges,
+which looked like "the surplus still covers it" and emptied the house battery
+into the car down to the SoC threshold. For the same reason the target
+current is rounded down, not to the nearest Ampere.
 """
+import math
 from dataclasses import dataclass
 from typing import Optional
+
+from .pv_logic import surplus_w
 
 MIN_AMP = 6
 VOLTAGE_V = 230
@@ -176,20 +185,13 @@ def evaluate(state: PvDirectInput) -> PvDirectResult:
     if state.powerwall_soc is None:
         return _unchanged_result("Akkustand der Powerwall nicht verfuegbar", state)
 
-    below_threshold = state.powerwall_soc < state.threshold
-    export_w = None if state.grid_w is None else -state.grid_w
-    export_override = (
-        below_threshold and export_w is not None and export_w > state.export_override_w
-    )
-
-    if below_threshold and not export_override:
-        return _stop_result(
-            f"Akkustand {state.powerwall_soc:.0f} % < {state.threshold:.0f} % "
-            "- keine Ladung",
-            state,
-        )
-
     if state.solar_w is None or state.grid_w is None or state.battery_w is None:
+        if state.powerwall_soc < state.threshold:
+            return _stop_result(
+                f"Akkustand {state.powerwall_soc:.0f} % < {state.threshold:.0f} % "
+                "- keine Ladung",
+                state,
+            )
         return _unchanged_result("Leistungswerte der Powerwall nicht verfuegbar", state)
 
     # What's currently spare: whatever the house is already exporting (or
@@ -214,7 +216,21 @@ def evaluate(state: PvDirectInput) -> PvDirectResult:
             and state.car_actually_charging is not False
             else 0.0
         )
-    available_power_w = export_w + assumed_car_draw_w
+    available_power_w = surplus_w(state.grid_w, state.battery_w, assumed_car_draw_w)
+
+    below_threshold = state.powerwall_soc < state.threshold
+    # The override looks at the surplus including the car's own draw, too -
+    # otherwise starting the car would immediately cancel the override.
+    export_override = below_threshold and available_power_w > state.export_override_w
+
+    if below_threshold and not export_override:
+        result = _stop_result(
+            f"Akkustand {state.powerwall_soc:.0f} % < {state.threshold:.0f} % "
+            "- keine Ladung",
+            state,
+        )
+        result.available_power_w = available_power_w
+        return result
 
     min_amp = MIN_AMP
     max_amp = max(state.max_amp, min_amp)
@@ -242,10 +258,10 @@ def evaluate(state: PvDirectInput) -> PvDirectResult:
 
     if use_three_phase:
         target_phase = 3
-        target_amp = round(_clamp(available_power_w / (3 * VOLTAGE_V), min_amp, max_amp))
+        target_amp = math.floor(_clamp(available_power_w / (3 * VOLTAGE_V), min_amp, max_amp))
     else:
         target_phase = 1
-        target_amp = round(_clamp(available_power_w / VOLTAGE_V, min_amp, max_amp))
+        target_amp = math.floor(_clamp(available_power_w / VOLTAGE_V, min_amp, max_amp))
 
     changed = (
         not state.charging_active

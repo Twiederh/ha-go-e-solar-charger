@@ -98,9 +98,8 @@ class WindowEdgeInput:
 
 
 def decide_window_edge(state: WindowEdgeInput) -> Optional[CarChargeResult]:
-    """Called on every price-window entering/leaving edge (and reused,
-    with entering=True, whenever something that affects the *current*
-    target changes mid-window - see cheap_controller.py). Returns the
+    """Called with entering=True for as long as the price window is open
+    (see cheap_controller.py's _reconcile) and leaving=True when it closes. Returns the
     target charge state for both cars, or None if this isn't actually an
     edge on a low-solar day (nothing to do - independent of the daily
     rollover action above, though both can fire on the same edge)."""
@@ -117,42 +116,6 @@ def decide_window_edge(state: WindowEdgeInput) -> Optional[CarChargeResult]:
         return CarChargeResult(zoe_wants, tesla_wants)
     if state.leaving and state.low_solar_today:
         return CarChargeResult(False, False)
-    return None
-
-
-@dataclass
-class PowerwallChargingEdgeInput:
-    powerwall_charging: bool  # newly read value
-    was_charging: bool  # previous value
-    zoe_charging: bool  # currently actually charging?
-    tesla_charging: bool
-    zoe_wants: bool  # would be charging if not for this arbitration
-    tesla_wants: bool
-    zoe_has_priority: bool
-
-
-def decide_powerwall_arbitration(state: PowerwallChargingEdgeInput) -> Optional[CarChargeResult]:
-    """Called whenever the Powerwall's own charging state changes while
-    the forced-charge window is already open on a low-solar day. Only
-    meaningful when both cars actually want to charge in the first place
-    - otherwise there's nothing to arbitrate between. Returns None when
-    nothing should change."""
-    if not (state.zoe_wants and state.tesla_wants):
-        return None
-
-    started = state.powerwall_charging and not state.was_charging
-    stopped = state.was_charging and not state.powerwall_charging
-
-    if started and state.zoe_charging and state.tesla_charging:
-        if state.zoe_has_priority:
-            return CarChargeResult(True, False)
-        return CarChargeResult(False, True)
-
-    if stopped and state.zoe_charging != state.tesla_charging:
-        # exactly one of the two is currently running - the other one was
-        # (presumably) paused for this exact reason, so resume both.
-        return CarChargeResult(True, True)
-
     return None
 
 

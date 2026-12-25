@@ -1,5 +1,7 @@
 """Glue between Home Assistant state and the pure logic in pv_logic.py."""
+import asyncio
 import logging
+from dataclasses import replace
 from datetime import timedelta
 from typing import Optional
 
@@ -87,6 +89,9 @@ class PvSurplusController:
         self.last_pushed_values: Optional[dict] = None
         self.last_pushed_at = None
 
+        # One evaluation at a time; see _handle_event.
+        self._lock = asyncio.Lock()
+        self._event_queued = False
         self._unsub_track = None
         self._unsub_interval = None
         # Set by __init__.py right after construction, if the cheap-grid-
@@ -141,10 +146,16 @@ class PvSurplusController:
 
     @callback
     def _handle_event(self, event: Event) -> None:
-        self.hass.async_create_task(self.async_evaluate())
+        # The Powerwall sensors usually change together - one queued
+        # evaluation covers all of them.
+        if not self._event_queued:
+            self._event_queued = True
+            self.hass.async_create_task(self.async_evaluate())
 
     @callback
     def _handle_tick(self, now) -> None:
+        if self._lock.locked():
+            return  # go-e is slow to answer - don't pile up requests
         self.hass.async_create_task(self.async_evaluate())
 
     def _read_float(self, entity_id: str):
@@ -157,6 +168,18 @@ class PvSurplusController:
             return None
 
     async def async_evaluate(self) -> None:
+        async with self._lock:
+            self._event_queued = False
+            await self._async_evaluate_locked()
+
+    async def _read_car_draw(self) -> Optional[float]:
+        try:
+            return await self._goe.get_total_power_w()
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("Konnte go-e-Ladeleistung nicht lesen: %s", exc)
+            return None
+
+    async def _async_evaluate_locked(self) -> None:
         # Recorded regardless of what happens below, so the raw inputs
         # behind the decision can always be checked in the UI - including
         # while suppressed or disabled.
@@ -179,17 +202,26 @@ class PvSurplusController:
             async_dispatcher_send(self.hass, self.signal)
             return
 
-        result = evaluate(
-            PvPushInput(
-                enabled=self.enabled,
-                powerwall_soc=self.last_read_values["powerwall_soc"],
-                threshold=self.threshold,
-                solar_w=self.last_read_values["solar_w"],
-                grid_w=self.last_read_values["grid_w"],
-                battery_w=self.last_read_values["battery_w"],
-                export_override_w=self.export_override_w,
-            )
+        push_input = PvPushInput(
+            enabled=self.enabled,
+            powerwall_soc=self.last_read_values["powerwall_soc"],
+            threshold=self.threshold,
+            solar_w=self.last_read_values["solar_w"],
+            grid_w=self.last_read_values["grid_w"],
+            battery_w=self.last_read_values["battery_w"],
+            export_override_w=self.export_override_w,
         )
+        result = evaluate(push_input)
+        if (
+            result.values is None
+            and self.enabled
+            and None not in self.last_read_values.values()
+        ):
+            # Not enough left over at first glance - but the car may be what
+            # is using it. Only then is go-e's measured draw needed.
+            car_draw_w = await self._read_car_draw()
+            if car_draw_w:
+                result = evaluate(replace(push_input, car_draw_w=car_draw_w))
 
         # What we actually computed and attempted to send - kept even if
         # the send itself below fails, since the point is to verify the

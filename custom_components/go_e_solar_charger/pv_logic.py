@@ -43,6 +43,13 @@ the integration now instead sends nothing at all whenever the surplus
 isn't sufficient (SoC below threshold, or export below MIN_SURPLUS_W),
 and lets that existing staleness safeguard do the actual stopping,
 instead of hoping go-e reacts to an explicit 0/0/0.
+
+"Surplus" here is what the house has left over *without* the car: export
+plus what the car is already drawing (that draw is no longer visible in the
+export), minus whatever the Powerwall is discharging. Comparing the bare
+export instead made charging oscillate: as soon as the car used the surplus,
+the export dropped below the minimum, sending stopped, go-e paused, the
+export came back, and so on.
 """
 from dataclasses import dataclass
 from typing import Optional
@@ -66,6 +73,14 @@ def _rounded_w(value: float) -> float:
     return 0.0 if rounded == 0 else rounded
 
 
+def surplus_w(
+    grid_w: float, battery_w: Optional[float], car_draw_w: Optional[float]
+) -> float:
+    """Power available to the car from PV alone (grid_w < 0 = export,
+    battery_w > 0 = Powerwall discharging)."""
+    return -grid_w + max(0.0, car_draw_w or 0.0) - max(0.0, battery_w or 0.0)
+
+
 PPV_KEY = "pPv"
 PGRID_KEY = "pGrid"
 PAKKU_KEY = "pAkku"
@@ -80,6 +95,8 @@ class PvPushInput:
     grid_w: Optional[float]  # negative = feeding into the grid
     battery_w: Optional[float]
     export_override_w: float
+    # Live charging power measured by go-e, None/0 if unknown or not charging.
+    car_draw_w: Optional[float] = None
 
 
 @dataclass
@@ -100,7 +117,11 @@ def evaluate(state: PvPushInput) -> PvPushResult:
         return PvPushResult("Akkustand der Powerwall nicht verfuegbar", None)
 
     below_threshold = state.powerwall_soc < state.threshold
-    export_w = None if state.grid_w is None else -state.grid_w
+    export_w = (
+        None
+        if state.grid_w is None
+        else surplus_w(state.grid_w, state.battery_w, state.car_draw_w)
+    )
     export_override = (
         below_threshold and export_w is not None and export_w > state.export_override_w
     )
@@ -125,13 +146,13 @@ def evaluate(state: PvPushInput) -> PvPushResult:
     if export_override:
         if insufficient_surplus:
             return PvPushResult(
-                f"Einspeisung {_rounded_w(export_w):.0f} W < Minimum {MIN_SURPLUS_W:.0f} W "
+                f"Ueberschuss {_rounded_w(export_w):.0f} W < Minimum {MIN_SURPLUS_W:.0f} W "
                 f"(trotz Akkustand {state.powerwall_soc:.0f} % < {state.threshold:.0f} %) "
                 "- keine PV-Freigabe an go-e",
                 None,
             )
         return PvPushResult(
-            f"Einspeisung {_rounded_w(export_w):.0f} W > {state.export_override_w:.0f} W trotz "
+            f"Ueberschuss {_rounded_w(export_w):.0f} W > {state.export_override_w:.0f} W trotz "
             f"Akkustand {state.powerwall_soc:.0f} % < {state.threshold:.0f} % "
             "- PV-Werte trotzdem gesendet",
             {PPV_KEY: state.solar_w, PGRID_KEY: state.grid_w, PAKKU_KEY: state.battery_w},

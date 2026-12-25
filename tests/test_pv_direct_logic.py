@@ -3,6 +3,8 @@ separate from tests/test_integration.py (which drives the whole thing
 through a real HA core) because the hysteresis/clamping edge cases here
 are much more precisely and cheaply covered as plain function calls.
 """
+import math
+
 from custom_components.go_e_solar_charger.pv_direct_logic import (
     ACTION_RELEASE,
     ACTION_START,
@@ -82,10 +84,21 @@ def test_missing_power_values_keeps_previous_state():
 
 def test_below_threshold_stops_when_charging():
     result = evaluate(
-        _base(powerwall_soc=30.0, charging_active=True, active_amp=10, active_phase=1)
+        _base(
+            powerwall_soc=30.0, grid_w=0.0, charging_active=True, active_amp=10, active_phase=1
+        )
     )
     assert result.action == ACTION_STOP
     assert result.charging_active is False
+
+
+def test_export_override_is_not_cancelled_by_the_cars_own_draw():
+    # 2000 W still exported on top of the 2300 W the car already uses.
+    result = evaluate(
+        _base(powerwall_soc=30.0, charging_active=True, active_amp=10, active_phase=1)
+    )
+    assert result.charging_active is True
+    assert result.available_power_w == 4300.0
 
 
 def test_below_threshold_and_not_charging_is_a_noop():
@@ -117,7 +130,7 @@ def test_starts_on_one_phase_when_surplus_is_modest():
     result = evaluate(_base(grid_w=-2000.0))
     assert result.action == ACTION_START
     assert result.target_phase == 1
-    assert result.target_amp == round(2000 / 230)
+    assert result.target_amp == math.floor(2000 / 230)
     assert result.available_power_w == 2000
 
 
@@ -132,7 +145,7 @@ def test_starts_on_three_phases_when_surplus_is_large():
     result = evaluate(_base(grid_w=-6000.0))
     assert result.action == ACTION_START
     assert result.target_phase == 3
-    assert result.target_amp == round(6000 / (3 * 230))
+    assert result.target_amp == math.floor(6000 / (3 * 230))
 
 
 def test_phase_switch_hysteresis_prevents_flapping_near_boundary():
@@ -173,7 +186,7 @@ def test_amp_change_while_charging_is_an_update_not_a_restart():
     )
     assert result.action == ACTION_UPDATE
     assert result.target_phase == 1
-    # round(3840 / 230) would be 17 A, clamped down to the configured max.
+    # math.floor(3840 / 230) would be 17 A, clamped down to the configured max.
     assert result.target_amp == MAX_AMP
 
 
@@ -205,7 +218,7 @@ def test_confirmed_not_charging_drops_the_assumed_draw():
     )
     assert result.available_power_w == 7400
     assert result.action == ACTION_UPDATE
-    assert result.target_amp == round(7400 / (3 * 230))
+    assert result.target_amp == math.floor(7400 / (3 * 230))
     assert result.target_phase == 3
     # Surfaced explicitly rather than silently repeating "Laedt direkt" as
     # if everything were fine - see pv_direct_controller.py for the

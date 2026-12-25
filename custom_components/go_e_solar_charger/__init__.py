@@ -41,7 +41,7 @@ an older entry missing them.
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 
-from .cheap_controller import CheapGridChargingController
+from .cheap_controller import CheapGridChargingController, cheap_store
 from .const import DOMAIN, PLATFORMS
 from .pv_controller import PvSurplusController
 from .pv_direct_controller import PvDirectController
@@ -58,19 +58,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         entry,
         pv_controller,
         zoe_controller=zoe_controller,
-        on_frc_changed=zoe_controller.async_evaluate,
+        on_frc_changed=zoe_controller.async_reassert,
     )
     pv_controller.set_direct_controller(pv_direct_controller)
     tesla_controller = TeslaChargingController(hass, entry, pv_controller)
     cheap_controller = CheapGridChargingController(
         hass,
         entry,
-        on_frc_changed=zoe_controller.async_evaluate,
+        on_frc_changed=zoe_controller.async_reassert,
         tesla_controller=tesla_controller,
         zoe_controller=zoe_controller,
         pv_controller=pv_controller,
         pv_direct_controller=pv_direct_controller,
     )
+    zoe_controller.set_frc_listener(cheap_controller.async_frc_overridden)
     pv_controller.set_suppressor(cheap_controller)
     pv_direct_controller.set_suppressor(cheap_controller)
     tesla_controller.set_suppressor(cheap_controller)
@@ -106,6 +107,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         controllers["cheap"].async_unload()
         controllers["tesla"].async_unload()
     return unload_ok
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    await cheap_store(hass, entry.entry_id).async_remove()
 
 
 async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:

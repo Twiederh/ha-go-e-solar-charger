@@ -88,7 +88,7 @@ class GoEClient:
         not "confirmed not charging"."""
         url = f"http://{self._host}/api/status"
         async with self._session.get(
-            url, headers=self._headers(), timeout=TIMEOUT
+            url, params={"filter": "car"}, headers=self._headers(), timeout=TIMEOUT
         ) as response:
             response.raise_for_status()
             body = await response.json(content_type=None)
@@ -119,7 +119,7 @@ class GoEClient:
         """
         url = f"http://{self._host}/api/status"
         async with self._session.get(
-            url, headers=self._headers(), timeout=TIMEOUT
+            url, params={"filter": "nrg"}, headers=self._headers(), timeout=TIMEOUT
         ) as response:
             response.raise_for_status()
             body = await response.json(content_type=None)

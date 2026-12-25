@@ -66,6 +66,12 @@ from .const import (
 # options entry at the end.
 
 
+def _optional_entity(key: str, defaults: dict) -> vol.Optional:
+    """An entity field that may stay empty, and can be emptied again later -
+    a `default` would silently fill the old value back in."""
+    return vol.Optional(key, description={"suggested_value": defaults.get(key)})
+
+
 def _connection_schema(defaults: dict) -> vol.Schema:
     return vol.Schema(
         {
@@ -99,10 +105,7 @@ def _zoe_schema(defaults: dict) -> vol.Schema:
                 CONF_ZOE_CHARGING_ON_STATE,
                 default=defaults.get(CONF_ZOE_CHARGING_ON_STATE, DEFAULT_ZOE_CHARGING_ON_STATE),
             ): str,
-            vol.Optional(
-                CONF_ZOE_CAR_CONNECTED_ENTITY,
-                default=defaults.get(CONF_ZOE_CAR_CONNECTED_ENTITY, vol.UNDEFINED),
-            ): selector.EntitySelector(
+            _optional_entity(CONF_ZOE_CAR_CONNECTED_ENTITY, defaults): selector.EntitySelector(
                 selector.EntitySelectorConfig(domain=["binary_sensor", "sensor"])
             ),
             vol.Optional(
@@ -188,18 +191,9 @@ def _pv_schema(defaults: dict) -> vol.Schema:
 def _cheap_schema(defaults: dict) -> vol.Schema:
     return vol.Schema(
         {
-            vol.Required(
-                CONF_CHEAP_FORECAST_ENTITY,
-                default=defaults.get(CONF_CHEAP_FORECAST_ENTITY, vol.UNDEFINED),
-            ): selector.EntitySelector(selector.EntitySelectorConfig(domain="sensor")),
-            vol.Required(
-                CONF_CHEAP_PRICE_ENTITY,
-                default=defaults.get(CONF_CHEAP_PRICE_ENTITY, vol.UNDEFINED),
-            ): selector.EntitySelector(selector.EntitySelectorConfig(domain="sensor")),
-            vol.Required(
-                CONF_CHEAP_GOE_PV_SWITCH_ENTITY,
-                default=defaults.get(CONF_CHEAP_GOE_PV_SWITCH_ENTITY, vol.UNDEFINED),
-            ): selector.EntitySelector(selector.EntitySelectorConfig(domain="switch")),
+            _optional_entity(CONF_CHEAP_FORECAST_ENTITY, defaults): selector.EntitySelector(selector.EntitySelectorConfig(domain="sensor")),
+            _optional_entity(CONF_CHEAP_PRICE_ENTITY, defaults): selector.EntitySelector(selector.EntitySelectorConfig(domain="sensor")),
+            _optional_entity(CONF_CHEAP_GOE_PV_SWITCH_ENTITY, defaults): selector.EntitySelector(selector.EntitySelectorConfig(domain="switch")),
             vol.Optional(
                 CONF_CHEAP_FORECAST_THRESHOLD,
                 default=defaults.get(
@@ -252,10 +246,7 @@ def _tesla_schema(defaults: dict) -> vol.Schema:
                 CONF_TESLA_CAR_NAME,
                 default=defaults.get(CONF_TESLA_CAR_NAME, DEFAULT_TESLA_CAR_NAME),
             ): str,
-            vol.Required(
-                CONF_TESLA_SWITCH_ENTITY,
-                default=defaults.get(CONF_TESLA_SWITCH_ENTITY, vol.UNDEFINED),
-            ): selector.EntitySelector(selector.EntitySelectorConfig(domain="switch")),
+            _optional_entity(CONF_TESLA_SWITCH_ENTITY, defaults): selector.EntitySelector(selector.EntitySelectorConfig(domain="switch")),
             vol.Optional(
                 CONF_TESLA_GRID_RELEASE_THRESHOLD,
                 default=defaults.get(
@@ -276,8 +267,16 @@ def _tesla_schema(defaults: dict) -> vol.Schema:
 
 def _normalize(data: dict) -> dict:
     data = dict(data)
-    if not data.get(CONF_ZOE_CAR_CONNECTED_ENTITY):
-        data[CONF_ZOE_CAR_CONNECTED_ENTITY] = None
+    # Stored explicitly as None when left empty, so that emptying a field in
+    # the options also overrides the value from the original setup.
+    for key in (
+        CONF_ZOE_CAR_CONNECTED_ENTITY,
+        CONF_CHEAP_FORECAST_ENTITY,
+        CONF_CHEAP_PRICE_ENTITY,
+        CONF_CHEAP_GOE_PV_SWITCH_ENTITY,
+        CONF_TESLA_SWITCH_ENTITY,
+    ):
+        data[key] = data.get(key) or None
     if not data.get(CONF_GOE_API_KEY):
         data[CONF_GOE_API_KEY] = ""
     # Free-text car names - blank (or whitespace-only) falls back to the

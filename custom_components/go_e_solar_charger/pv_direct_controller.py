@@ -18,6 +18,7 @@ even tries to start against an active limit-stop), and additionally calls
 affecting action, exactly like cheap_controller.py already does - so a
 stop that happens to race with this feature still gets the last word.
 """
+import asyncio
 import logging
 import time
 from dataclasses import replace
@@ -103,6 +104,13 @@ class PvDirectController:
         self._active_amp: Optional[float] = None
         self._active_phase: Optional[int] = None
         self._last_applied_at: Optional[float] = None
+        # Whether go-e's frc/psm still carry something this feature set -
+        # including a plain "Off". Must be handed back when the feature goes
+        # inactive, or that Off would block the charger for good.
+        self._owns_frc: bool = False
+        # One evaluation at a time; see _handle_event.
+        self._lock = asyncio.Lock()
+        self._event_queued = False
 
         # Exposed as sensor attributes (see sensor.py), same rationale as
         # PvSurplusController's last_read_values/last_pushed_values.
@@ -150,6 +158,9 @@ class PvDirectController:
             self._handle_tick,
             timedelta(seconds=PV_DIRECT_REASSERT_INTERVAL_SECONDS),
         )
+        # frc/psm survive a Home Assistant restart on go-e's side, our own
+        # tracking doesn't - assume they are ours if this mode is active.
+        self._owns_frc = self._pv.control_mode == PV_CONTROL_MODE_DIRECT and self._pv.enabled
         await self.async_evaluate()
 
     def async_unload(self) -> None:
@@ -162,7 +173,12 @@ class PvDirectController:
 
     @callback
     def _handle_event(self, event: Event) -> None:
-        self.hass.async_create_task(self.async_evaluate())
+        # The Powerwall sensors usually change together - one queued
+        # evaluation covers all of them, instead of several running in
+        # parallel and each sending the full start sequence (incl. psm).
+        if not self._event_queued:
+            self._event_queued = True
+            self.hass.async_create_task(self.async_evaluate())
 
     @callback
     def _handle_tick(self, now) -> None:
@@ -208,6 +224,11 @@ class PvDirectController:
         return power_w
 
     async def async_evaluate(self) -> None:
+        async with self._lock:
+            self._event_queued = False
+            await self._async_evaluate_locked()
+
+    async def _async_evaluate_locked(self) -> None:
         self.last_read_values = {
             "solar_w": self._read_float(self._solar_entity),
             "grid_w": self._read_float(self._grid_entity),
@@ -217,7 +238,7 @@ class PvDirectController:
 
         if self._suppressed_by is not None and self._suppressed_by.suppress_pv:
             await self._apply(
-                ACTION_RELEASE if self._charging_active else None,
+                ACTION_RELEASE if self._owns_frc else None,
                 "Pausiert (Guenstigstrom-Tag aktiv)",
                 None,
                 None,
@@ -226,7 +247,7 @@ class PvDirectController:
 
         if self._pv.control_mode != PV_CONTROL_MODE_DIRECT:
             await self._apply(
-                ACTION_RELEASE if self._charging_active else None,
+                ACTION_RELEASE if self._owns_frc else None,
                 "Inaktiv (Werte senden aktiv)",
                 None,
                 None,
@@ -236,6 +257,20 @@ class PvDirectController:
         zoe_force_off = (
             self._zoe_controller.force_off_active if self._zoe_controller is not None else False
         )
+
+        if not self._pv.enabled:
+            await self._apply(
+                ACTION_RELEASE if self._owns_frc else None, "Deaktiviert", None, None
+            )
+            return
+
+        if zoe_force_off:
+            # The limit owns frc now. Forget our own charge so that a clean
+            # start follows once the limit is lifted.
+            self._charging_active = False
+            self._active_amp = None
+            self._active_phase = None
+            self._frc_reasserted_for_stall = False
 
         # Fetched while we believe we're driving a charge for
         # pv_direct_logic.py's assumed-draw sanity check (see its module
@@ -406,6 +441,9 @@ class PvDirectController:
             # untouched so the next evaluation retries applying `action`,
             # rather than silently believing the change already happened.
             return False
+
+        if action is not None:
+            self._owns_frc = action != ACTION_RELEASE
 
         if action in (ACTION_START, ACTION_UPDATE):
             self._charging_active = True

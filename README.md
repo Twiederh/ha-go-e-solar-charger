@@ -328,7 +328,7 @@ selbst entscheiden zu lassen, berechnet die Integration Ladestrom (Ampere)
 und Phasenzahl (1/3) selbst und setzt sie direkt per `GET
 http://<go-e>/api/set?amp=<A>` bzw. `?psm=<0|1|2>`. Verfuegbare
 Ueberschussleistung = aktuelle Netzleistung (Einspeisung positiv
-gerechnet) + der zuletzt selbst vorgegebene Ladestrom (der ja bereits in
+gerechnet) - Entladeleistung der Powerwall + der zuletzt selbst vorgegebene Ladestrom (der ja bereits in
 der Netzleistung "steckt" - sonst wuerde der Ueberschuss mit jedem
 Ladeschritt kleiner statt nur die Verteilung sich aendern). Ab 3 * 6 A *
 230 V = 4140 W (abzueglich/zuzueglich eines Hysterese-Puffers von 400 W,
@@ -533,6 +533,36 @@ koennte go-e einfach mit den letzten echten (veralteten) Werten
 weiterladen, hat sich damit als unbegruendet erwiesen - genau dafuer gibt
 es ja die 5-Sekunden-Zeitueberschreitung.
 
+### Aenderungen in v0.8.8
+
+- **Ladelimit hat jetzt wirklich immer Vorrang:** war das Limit beim Beginn
+  des Guenstigfensters schon erreicht, wurde trotzdem `frc=On` gesendet und
+  darueber hinaus geladen. Schlug der Stopp-Befehl einmal fehl, wurde er
+  nicht wiederholt - jetzt alle 30 Sekunden, bis er ankommt. Faellt der
+  "Fahrzeug verbunden"-Sensor kurz aus, bleibt ein aktiver Stopp bestehen.
+- **Guenstigstrom-Laden uebersteht Neustarts:** Tagesentscheidung und
+  zuletzt gesendeter Befehl werden gespeichert. Vorher konnte ein Neustart
+  im Fenster dazu fuehren, dass nach dessen Ende weiter zwangsgeladen wurde.
+- **Guenstigstrom-Laden faengt Luecken auf:** fehlgeschlagene Befehle werden
+  jede Minute wiederholt, ein erst im Fenster angestecktes Auto wird
+  geladen, und eine beim Start noch fehlende Solar-Vorhersage wird
+  uebernommen, sobald sie verfuegbar ist.
+- **Nur echter PV-Ueberschuss:** was die Powerwall gerade abgibt, wird vom
+  Ueberschuss abgezogen - in beiden PV-Modi. Vorher konnte die
+  Direktsteuerung die Powerwall bis zur Akkustand-Schwelle ins Auto
+  entladen. Der Zielstrom wird ausserdem abgerundet. Kleiner Rest: um
+  haeufiges Umschalten zu vermeiden, wird 3-phasig erst 400 W unter dem
+  Minimum verlassen.
+- **"Werte senden" pendelt nicht mehr:** die eigene Ladeleistung des Autos
+  (live vom go-e gelesen) zaehlt zum Ueberschuss dazu. Vorher brach das
+  Senden ab, sobald das Auto den Ueberschuss nutzte. Gleiches gilt fuer die
+  Sofort-Freigabe-Schwelle.
+- **Direktsteuerung verlassen gibt den go-e immer frei**, auch wenn sie das
+  Laden zuletzt gestoppt hatte (vorher blieb `frc=Off` stehen).
+- Gleichzeitige Sensor-Aenderungen loesen Befehle nur noch einmal aus.
+- Die Schritte "Guenstigstrom-Laden" und "Tesla-Ladesteuerung" lassen sich
+  bei der Einrichtung jetzt tatsaechlich leer lassen und spaeter leeren.
+
 ### Guenstigstrom-Laden
 
 Zwei unabhaengige taegliche Rhythmen steuern dieses Feature:
@@ -551,15 +581,12 @@ Zwei unabhaengige taegliche Rhythmen steuern dieses Feature:
    mit Mitternacht zusammen - genau der Moment, in dem die am Vorabend
    gelatchte Entscheidung zur "heutigen" Entscheidung wird.
 
-Bei der Installation, einem Update bzw. jedem Neustart von Home Assistant
-geht diese zwischengespeicherte Entscheidung verloren (sie wird nirgends
-dauerhaft abgelegt). Damit nicht bis zur naechsten 20:30-Auswertung
-gewartet werden muss, wird die Solar-Vorhersage direkt beim Start einmal
-sofort abgerufen und sowohl als "morgen"- als auch als "heute"-Entscheidung
-uebernommen - so greift die Erkennung eines Guenstigstrom-Tags (und die
-damit verbundene Stilllegung, siehe unten) sofort, statt erst am naechsten
-Tag. Der "Guenstigstrom Jetzt testen"-Button macht genau dasselbe, jederzeit
-manuell auf Wunsch.
+Die Entscheidung wird gespeichert und gilt nach einem Neustart weiter.
+Gibt es noch keine (Erstinstallation, oder Home Assistant war laenger aus),
+wird die Solar-Vorhersage sofort abgerufen - bzw. sobald der Sensor
+verfuegbar ist - und sowohl als "morgen"- als auch als "heute"-Entscheidung
+uebernommen. Der "Guenstigstrom Jetzt testen"-Button uebernimmt die aktuelle
+Vorhersage jederzeit manuell fuer beide Tage.
 
 Ist "heute" laut dieser Entscheidung ein Guenstigstrom-Tag, passiert
 Folgendes fuer den **ganzen Tag**: der go-e-eigene
@@ -569,13 +596,12 @@ mehr (auch nicht die Sicherheits-Nullen) an den go-e, und die eigene
 PV-/Einspeise-Logik der Tesla-Ladesteuerung wird ebenfalls stillgelegt -
 ab jetzt steuert ausschliesslich das Guenstigstrom-Laden beide Fahrzeuge.
 
-**Nur beim Betreten/Verlassen des Guenstigfensters** (nicht kontinuierlich)
-wird beim go-e `frc=On` gesetzt, solange ein Fahrzeug verbunden ist, und
-beim Verlassen wieder auf `frc=Neutral` zurueckgesetzt - damit das
-unabhaengige SoC-Ladelimit ("Auto Ladelimit") jederzeit weiterhin stoppen
-kann, ohne dass sich beide Funktionen gegenseitig ueberschreiben. Ist ein
-Tesla konfiguriert, wird sein Lade-Schalter beim selben Fenster-Ein-/
-Austritt analog ein-/ausgeschaltet.
+Im Guenstigfenster wird beim go-e `frc=On` gesetzt, solange ein Fahrzeug
+verbunden ist, und beim Verlassen wieder `frc=Neutral`. Gesendet wird nur
+bei einer Aenderung oder wenn der letzte Befehl nicht ankam. Hat das
+SoC-Ladelimit ("Auto Ladelimit") das Auto gestoppt, sendet dieses Feature
+nichts. Ist ein Tesla konfiguriert, wird sein Lade-Schalter beim selben
+Fenster-Ein-/Austritt analog ein-/ausgeschaltet.
 
 Laedt die Powerwall dabei selbst mit Netzstrom (Ladeleistung ueber der
 "Guenstigstrom Powerwall-Ladeleistung-Schwelle", Standard 200 W - z. B.

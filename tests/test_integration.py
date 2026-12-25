@@ -746,8 +746,8 @@ async def test_tesla_charging_follows_powerwall_soc_and_grid_export(
         # export drops again, but the Powerwall itself now reached the
         # threshold -> stays released via the SoC condition instead.
         calls_before = mock_set_tesla.call_count
-        hass.states.async_set(PV_GRID_ENTITY, "-200")
         hass.states.async_set(PV_SOC_ENTITY, "60")
+        hass.states.async_set(PV_GRID_ENTITY, "-200")
         await hass.async_block_till_done()
         assert mock_set_tesla.call_args.args == (True,)
         assert mock_set_tesla.call_count == calls_before  # no redundant call, already True
@@ -1277,9 +1277,9 @@ async def test_pv_direct_control_mode_switch(hass, enable_custom_integrations):
 
         assert "Laedt direkt" in _state(hass, status_entity)
         assert mock_psm.call_args.args[0] == PSM_FORCE_3_PHASE
-        # 6000 W / (3 * 230 V) = 8.7 A, rounded to 9 A - well under the
+        # 6000 W / (3 * 230 V) = 8.7 A, rounded down to 8 A - well under the
         # configured 16 A max, so no clamping kicks in here.
-        assert mock_amp.call_args.args[0] == 9
+        assert mock_amp.call_args.args[0] == 8
         assert mock_on.call_count == 1
         assert _state(hass, f"sensor.{DEVICE_SLUG}_pv_freigabe_status") == "Inaktiv (Direkte Steuerung aktiv)"
 
@@ -1291,7 +1291,7 @@ async def test_pv_direct_control_mode_switch(hass, enable_custom_integrations):
         attrs = hass.states.get(status_entity).attributes
         assert attrs["gelesen_solar_w"] == 6000.0
         assert attrs["berechneter_ueberschuss_w"] == 6000.0
-        assert attrs["ziel_ampere"] == 9
+        assert attrs["ziel_ampere"] == 8
         assert attrs["ziel_phasen"] == 3
 
         # Switch back to "send values" - hands go-e back (release + psm
@@ -1540,15 +1540,15 @@ async def test_pv_direct_corrects_surplus_once_goe_confirms_not_charging(
         # not just while already charging - so it can also catch a stop
         # that silently didn't take effect (see the v0.8.4 bugfix below).
         assert mock_car_state.call_count == 1
-        # 6000 W / (3 * 230 V) = 8.7 A, rounded to 9 A.
-        assert mock_amp.call_args.args[0] == 9
+        # 6000 W / (3 * 230 V) = 8.7 A, rounded down to 8 A.
+        assert mock_amp.call_args.args[0] == 8
         assert hass.states.get(status_entity).attributes["berechneter_ueberschuss_w"] == 6000.0
         assert mock_on.call_count == 1  # the initial ACTION_START
 
         button_entity = f"button.{DEVICE_SLUG}_direkte_steuerung_jetzt_anwenden"
 
-        # go-e confirms the car is actually charging - the assumed 9 A / 3-
-        # phase (6210 W) is added back on top of the unchanged 6000 W
+        # go-e confirms the car is actually charging - the assumed 8 A / 3-
+        # phase (5520 W) is added back on top of the unchanged 6000 W
         # export, same as before the fix (this is the intended feedback
         # behaviour when the assumption is confirmed correct).
         mock_car_state.return_value = 2  # CAR_STATE_CHARGING
@@ -1558,7 +1558,7 @@ async def test_pv_direct_corrects_surplus_once_goe_confirms_not_charging(
         await hass.async_block_till_done()
         assert mock_car_state.call_count == 2
         attrs = hass.states.get(status_entity).attributes
-        assert attrs["berechneter_ueberschuss_w"] == 6000.0 + 9 * 3 * 230
+        assert attrs["berechneter_ueberschuss_w"] == 6000.0 + 8 * 3 * 230
         assert attrs["auto_laedt_wirklich"] is True
         assert mock_on.call_count == 1  # confirmed fine - no need to re-send frc=On
 
@@ -1582,7 +1582,7 @@ async def test_pv_direct_corrects_surplus_once_goe_confirms_not_charging(
         assert attrs["gelesener_goe_ladezustand"] == CAR_STATE_COMPLETE
         assert mock_amp.call_args.args[0] != 16
         status_text = _state(hass, status_entity)
-        assert "Laedt direkt: 9 A" in status_text
+        assert "Laedt direkt: 8 A" in status_text
         assert "Auto laedt laut go-e-Status nicht" in status_text
         assert mock_on.call_count == 2  # frc=On re-sent once to try to recover
 
@@ -1636,7 +1636,7 @@ async def test_pv_direct_does_not_resend_psm_on_a_bare_amp_update(
 
     hass.states.async_set(PV_SOC_ENTITY, "70")
     hass.states.async_set(PV_SOLAR_ENTITY, "6000")
-    hass.states.async_set(PV_GRID_ENTITY, "-6000")  # starts on 3 phases
+    hass.states.async_set(PV_GRID_ENTITY, "-6210")  # starts on 3 phases
     hass.states.async_set(PV_BATTERY_ENTITY, "0")
 
     with patch(
@@ -1910,16 +1910,16 @@ async def test_pv_direct_prefers_real_measured_draw_over_the_amp_phase_guess(
 
         # Initial start: no real power reading yet possible (wasn't
         # charging a moment ago), so it's still the plain guess -
-        # 6000 W / (3 * 230 V) = 8.7 A, rounded to 9 A.
-        assert mock_amp.call_args.args[0] == 9
+        # 6000 W / (3 * 230 V) = 8.7 A, rounded down to 8 A.
+        assert mock_amp.call_args.args[0] == 8
         assert mock_power.call_count == 0
 
         # Now go-e's own live measurement says the car is actually only
         # drawing 1000 W (charge curve tapering near full) - NOT the
-        # 9 A * 3 * 230 V = 6210 W the plain guess would still assume.
+        # 8 A * 3 * 230 V = 5520 W the plain guess would still assume.
         # The real reading must be used: 6000 (export) + 1000 (real draw)
         # = 7000 W available, i.e. 10 A - not the wildly overstated
-        # 6000 + 6210 = 12210 W (which would clamp to the 16 A max).
+        # 6000 + 5520 = 11520 W (which would clamp to the 16 A max).
         mock_power.return_value = 1000.0
         button_entity = f"button.{DEVICE_SLUG}_direkte_steuerung_jetzt_anwenden"
         await hass.services.async_call(

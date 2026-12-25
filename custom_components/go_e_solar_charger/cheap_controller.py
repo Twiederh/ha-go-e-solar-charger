@@ -1,12 +1,20 @@
 """Glue between Home Assistant state and the pure logic in cheap_logic.py.
 
-Internal tracking state (_next_day_*, _today_*, _suppressing, _was_cheap,
-_zoe_charging, _tesla_charging, _powerwall_was_charging) is kept up to date
-regardless of whether the feature is enabled, so a re-enable can catch up
-immediately instead of waiting for the next evening/midnight cycle. Only
-the actual HA/go-e/Tesla side effects are gated by `self.enabled`.
+The daily decision (_next_day_*, _today_*) is kept up to date regardless of
+whether the feature is enabled, so a re-enable can catch up immediately
+instead of waiting for the next evening/midnight cycle. It is also stored on
+disk together with what was last sent to go-e: a restart in the middle of the
+cheap window must neither re-decide "today" from a forecast that already
+describes the next day, nor forget that charging is still being forced.
+
+What both cars should be doing is derived from the current situation in
+_reconcile(), which runs on every relevant change and once a minute. It only
+sends something when that differs from what was last sent *successfully*, so a
+failed command is retried and a car plugged in mid-window is picked up.
 """
+import asyncio
 import logging
+from datetime import date, timedelta
 from typing import Optional
 
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
@@ -14,19 +22,22 @@ from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_send
-from homeassistant.helpers.event import async_track_state_change_event, async_track_time_change
+from homeassistant.helpers.event import (
+    async_track_state_change_event,
+    async_track_time_change,
+    async_track_time_interval,
+)
+from homeassistant.helpers.storage import Store
+from homeassistant.util import dt as dt_util
 
 from .cheap_logic import (
     ACTION_ENTER_LOW_SOLAR_DAY,
     ACTION_EXIT_LOW_SOLAR_DAY,
-    CarChargeResult,
     DailyRolloverInput,
     ForecastDecisionInput,
-    PowerwallChargingEdgeInput,
     PriceWindowInput,
     WindowEdgeInput,
     decide_daily_rollover,
-    decide_powerwall_arbitration,
     decide_window_edge,
     is_cheap_now,
     is_low_solar_day,
@@ -52,12 +63,28 @@ from .const import (
     DEFAULT_TESLA_CAR_NAME,
     DEFAULT_ZOE_CAR_CONNECTED_ON_STATE,
     DEFAULT_ZOE_CAR_NAME,
+    DOMAIN,
     PV_CONTROL_MODE_DIRECT,
     SIGNAL_CHEAP_STATUS_UPDATE,
 )
 from .goe_client import GoEClient
 
 _LOGGER = logging.getLogger(__name__)
+
+RECONCILE_INTERVAL = timedelta(seconds=60)
+
+# What this feature wants go-e's "frc" to be / last successfully set it to.
+FORCE_NEUTRAL = "neutral"
+FORCE_ON = "on"
+FORCE_OFF = "off"
+# After a restart: something was being forced, but whether it still is, is
+# anyone's guess - so whatever is wanted now gets sent in any case.
+FORCE_UNKNOWN = "unknown"
+
+
+def cheap_store(hass: HomeAssistant, entry_id: str) -> Store:
+    return Store(hass, 1, f"{DOMAIN}.{entry_id}.cheap")
+
 
 NOT_CONFIGURED_TEXT = (
     'Nicht konfiguriert - bitte unter "Konfigurieren" Solar-Vorhersage, '
@@ -153,16 +180,30 @@ class CheapGridChargingController:
         self.enabled: bool = True
         self.status_text: str = "Initialisiere ..."
 
+        # The *_date fields say whether there is a decision at all (None = no
+        # usable forecast so far) and, after a restart, which day it is for.
+        self._next_day_date: Optional[date] = None
+        self._today_date: Optional[date] = None
         self._next_day_low_solar: bool = False
         self._next_day_forecast_kwh: Optional[float] = None
         self._today_low_solar: bool = False
         self._today_forecast_kwh: Optional[float] = None
         self._suppressing: bool = False
-        self._zoe_charging: bool = False
-        self._tesla_charging: bool = False
+        self._zoe_applied: str = FORCE_NEUTRAL
+        self._command_failed: bool = False
+        # None = same meaning as FORCE_UNKNOWN
+        self._tesla_charging: Optional[bool] = False
         self._was_cheap: Optional[bool] = None
-        self._powerwall_was_charging: Optional[bool] = None
 
+        self._store = cheap_store(hass, entry.entry_id)
+        self._saved: Optional[dict] = None
+        # All handlers await go-e/services in the middle of changing the
+        # state above, so they must not interleave.
+        self._lock = asyncio.Lock()
+
+        self._unsub_forecast = None
+        self._unsub_connected = None
+        self._unsub_reconcile = None
         self._unsub_price = None
         self._unsub_battery = None
         self._unsub_eval_timer = None
@@ -185,6 +226,10 @@ class CheapGridChargingController:
         true, since this controller drives the Tesla switch directly."""
         return self.enabled and self._suppressing
 
+    @property
+    def _zoe_charging(self) -> bool:
+        return self._zoe_applied == FORCE_ON
+
     async def async_setup(self) -> None:
         if not self._configured:
             self.status_text = NOT_CONFIGURED_TEXT
@@ -196,8 +241,18 @@ class CheapGridChargingController:
         )
         if self._battery_entity:
             self._unsub_battery = async_track_state_change_event(
-                self.hass, [self._battery_entity], self._handle_battery_event
+                self.hass, [self._battery_entity], self._handle_reconcile
             )
+        if self._car_connected_entity:
+            self._unsub_connected = async_track_state_change_event(
+                self.hass, [self._car_connected_entity], self._handle_reconcile
+            )
+        self._unsub_forecast = async_track_state_change_event(
+            self.hass, [self._forecast_entity], self._handle_forecast_event
+        )
+        self._unsub_reconcile = async_track_time_interval(
+            self.hass, self._handle_reconcile, RECONCILE_INTERVAL
+        )
         self._unsub_eval_timer = async_track_time_change(
             self.hass,
             self._handle_evening_eval,
@@ -205,22 +260,53 @@ class CheapGridChargingController:
             minute=CHEAP_FORECAST_EVAL_MINUTE,
             second=0,
         )
-        # Baseline reads so the very first real changes are correctly
-        # classified as edges (or not) instead of being compared against
-        # "unknown".
-        self._was_cheap = is_cheap_now(self._read_price_input())
-        self._powerwall_was_charging = self._read_powerwall_charging()
+        async with self._lock:
+            await self._async_restore()
+            # Whatever could not be restored (fresh install, or Home
+            # Assistant was off for longer) is sampled right now rather than
+            # waiting for the next evening evaluation.
+            self._adopt_missing_decisions()
+            await self._async_resync()
+            self._refresh_status()
 
-        # None of _next_day_*/_today_* survives a restart (fresh install,
-        # an update, or just Home Assistant restarting) - without this,
-        # the integration would show "noch keine Vorhersage fuer heute
-        # uebernommen" and do nothing on a genuine low-solar day until the
-        # next scheduled evening evaluation, which could be most of a day
-        # away. So sample the forecast right now and apply it immediately,
-        # exactly like the manual-test button does.
-        self._resample_forecast_now()
-        await self._async_resync()
-        self._refresh_status()
+    async def _async_restore(self) -> None:
+        stored = await self._store.async_load()
+        if not stored:
+            return
+        self._saved = stored
+        if stored["zoe_applied"] != FORCE_NEUTRAL:
+            self._zoe_applied = FORCE_UNKNOWN
+        if stored["tesla_charging"]:
+            self._tesla_charging = None
+        today = dt_util.now().date()
+        by_date = {
+            stored[f"{slot}_date"]: (stored[f"{slot}_low_solar"], stored[f"{slot}_forecast_kwh"])
+            # next_day last: if both name the same day it is the newer one
+            for slot in ("today", "next_day")
+            if stored[f"{slot}_date"]
+        }
+        if (decision := by_date.get(today.isoformat())) is not None:
+            self._today_low_solar, self._today_forecast_kwh = decision
+            self._today_date = today
+        tomorrow = today + timedelta(days=1)
+        if (decision := by_date.get(tomorrow.isoformat())) is not None:
+            self._next_day_low_solar, self._next_day_forecast_kwh = decision
+            self._next_day_date = tomorrow
+
+    async def _async_save(self) -> None:
+        data = {
+            "today_date": self._today_date.isoformat() if self._today_date else None,
+            "today_low_solar": self._today_low_solar,
+            "today_forecast_kwh": self._today_forecast_kwh,
+            "next_day_date": self._next_day_date.isoformat() if self._next_day_date else None,
+            "next_day_low_solar": self._next_day_low_solar,
+            "next_day_forecast_kwh": self._next_day_forecast_kwh,
+            "zoe_applied": self._zoe_applied,
+            "tesla_charging": self._tesla_charging is not False,
+        }
+        if data != self._saved:
+            await self._store.async_save(data)
+            self._saved = data
 
     def async_unload(self) -> None:
         if self._unsub_price:
@@ -232,6 +318,10 @@ class CheapGridChargingController:
         if self._unsub_eval_timer:
             self._unsub_eval_timer()
             self._unsub_eval_timer = None
+        for name in ("_unsub_forecast", "_unsub_connected", "_unsub_reconcile"):
+            if unsub := getattr(self, name):
+                unsub()
+                setattr(self, name, None)
 
     # --- sensor reads ----------------------------------------------------
 
@@ -288,99 +378,90 @@ class CheapGridChargingController:
 
     # --- event handlers ----------------------------------------------------
 
-    def _resample_forecast_now(self) -> None:
-        """Reads the forecast entity's current value and latches it as
-        both tomorrow's *and* today's decision. Used at startup (nothing
-        about _next_day_*/_today_* survives a restart/reload - see
-        async_setup) and by the manual-test button. NOT used by the daily
-        evening evaluation below, which must only ever touch tomorrow's
-        decision and leave today's alone."""
+    def _sample_forecast(self, *, today: bool, next_day: bool) -> None:
+        """Latches the forecast entity's current value as the decision for
+        the given day(s); keeps the previous one if it is unavailable."""
         forecast_kwh = self._read_float(self._forecast_entity)
         decision = is_low_solar_day(ForecastDecisionInput(forecast_kwh, self.forecast_threshold))
-        if decision is not None:
+        if decision is None:
+            return
+        date_now = dt_util.now().date()
+        if next_day:
             self._next_day_low_solar = decision
             self._next_day_forecast_kwh = forecast_kwh
+            self._next_day_date = date_now + timedelta(days=1)
+        if today:
             self._today_low_solar = decision
             self._today_forecast_kwh = forecast_kwh
+            self._today_date = date_now
+
+    def _adopt_missing_decisions(self) -> None:
+        self._sample_forecast(
+            today=self._today_date is None, next_day=self._next_day_date is None
+        )
+
+    @callback
+    def _handle_forecast_event(self, event: Event) -> None:
+        # Only fills gaps (e.g. the forecast integration came up after this
+        # one); an existing decision is changed by the evening evaluation.
+        if self._today_date is None or self._next_day_date is None:
+            self.hass.async_create_task(self._async_adopt_forecast())
+
+    async def _async_adopt_forecast(self) -> None:
+        async with self._lock:
+            self._adopt_missing_decisions()
+            await self._async_resync()
+            self._refresh_status()
 
     @callback
     def _handle_evening_eval(self, now) -> None:
         self.hass.async_create_task(self._async_evening_eval())
 
     async def _async_evening_eval(self) -> None:
-        forecast_kwh = self._read_float(self._forecast_entity)
-        decision = is_low_solar_day(ForecastDecisionInput(forecast_kwh, self.forecast_threshold))
-        if decision is not None:
-            self._next_day_low_solar = decision
-            self._next_day_forecast_kwh = forecast_kwh
-        self._refresh_status()
+        async with self._lock:
+            self._sample_forecast(today=False, next_day=True)
+            await self._async_save()
+            self._refresh_status()
 
     @callback
     def _handle_price_event(self, event: Event) -> None:
         self.hass.async_create_task(self._async_handle_price_change())
 
     async def _async_handle_price_change(self) -> None:
-        now_cheap = is_cheap_now(self._read_price_input())
-        if now_cheap is None:
+        async with self._lock:
+            now_cheap = is_cheap_now(self._read_price_input())
+            # The very first reading after a start is not an edge: the window
+            # may have been open for hours already.
+            if now_cheap and self._was_cheap is False:
+                # The price window opens exactly at local midnight in this
+                # setup, which conveniently is also the right moment to roll
+                # yesterday evening's latched decision over into "today"'s.
+                has_decision = self._next_day_date is not None
+                self._today_low_solar = has_decision and self._next_day_low_solar
+                self._today_forecast_kwh = self._next_day_forecast_kwh if has_decision else None
+                self._today_date = dt_util.now().date() if has_decision else None
+                self._next_day_date = None
+                if not has_decision:
+                    self._sample_forecast(today=True, next_day=False)
+            await self._async_resync()
             self._refresh_status()
-            return
-
-        was_cheap = bool(self._was_cheap)
-        entering = now_cheap and not was_cheap
-        leaving = was_cheap and not now_cheap
-        self._was_cheap = now_cheap
-
-        if entering:
-            # The price window opens exactly at local midnight in this
-            # setup, which conveniently is also the right moment to roll
-            # yesterday evening's latched decision over into "today"'s.
-            self._today_low_solar = self._next_day_low_solar
-            self._today_forecast_kwh = self._next_day_forecast_kwh
-            rollover_action = decide_daily_rollover(
-                DailyRolloverInput(
-                    was_suppressing=self._suppressing, low_solar_today=self._today_low_solar
-                )
-            )
-            await self._apply_rollover_action(rollover_action)
-
-        edge_result = decide_window_edge(self._window_edge_input(entering=entering, leaving=leaving))
-        if edge_result is not None:
-            await self._apply_car_charging(
-                edge_result, zoe_stop_mode="neutral" if leaving else "off"
-            )
-        self._refresh_status()
 
     @callback
-    def _handle_battery_event(self, event: Event) -> None:
-        self.hass.async_create_task(self._async_handle_battery_change())
+    def _handle_reconcile(self, _event_or_now) -> None:
+        self.hass.async_create_task(self._async_handle_reconcile())
 
-    async def _async_handle_battery_change(self) -> None:
-        # Only meaningful while the forced window is actually open on a
-        # low-solar day - otherwise there's nothing being arbitrated.
-        if not (self._today_low_solar and bool(self._was_cheap)):
-            return
-        now_charging = self._read_powerwall_charging()
-        was_charging = bool(self._powerwall_was_charging)
-        self._powerwall_was_charging = now_charging
-        if now_charging == was_charging:
-            return
+    async def _async_handle_reconcile(self) -> None:
+        async with self._lock:
+            await self._reconcile()
+            self._refresh_status()
 
-        result = decide_powerwall_arbitration(
-            PowerwallChargingEdgeInput(
-                powerwall_charging=now_charging,
-                was_charging=was_charging,
-                zoe_charging=self._zoe_charging,
-                tesla_charging=self._tesla_charging,
-                zoe_wants=bool(self._read_car_connected()),
-                tesla_wants=self._tesla_configured(),
-                zoe_has_priority=self._zoe_has_priority(),
-            )
-        )
-        if result is not None:
-            # A mid-window pause must actually stop the go-e, not just hand
-            # it back to Auto-Ladelimit's own SoC logic.
-            await self._apply_car_charging(result, zoe_stop_mode="off")
-        self._refresh_status()
+    @callback
+    def async_frc_overridden(self) -> None:
+        """The Auto charge limit has just written "frc" itself, so whatever
+        this feature had set there is gone."""
+        if self._configured:
+            self._zoe_applied = FORCE_NEUTRAL
+            self._handle_reconcile(None)
 
     # --- action application ----------------------------------------------
 
@@ -413,36 +494,68 @@ class CheapGridChargingController:
             # PV_DIRECT_REASSERT_INTERVAL_SECONDS later) its own timer.
             await self._pv_direct_controller.async_evaluate()
 
-    async def _apply_zoe_charging(self, should_charge: bool, *, stop_mode: str) -> None:
-        if should_charge == self._zoe_charging:
+    async def _reconcile(self) -> None:
+        """Brings both cars in line with the current situation - see the
+        module docstring."""
+        self._command_failed = False
+        if self.enabled and self._today_low_solar and self._was_cheap:
+            window = self._window_edge_input(entering=True, leaving=False)
+            if window.car_connected is None and self._car_connected_entity:
+                # Sensor dropout: keep an already forced charge going, but
+                # don't start one - and don't hold up the other car.
+                window.car_connected = self._zoe_applied != FORCE_NEUTRAL
+            target = decide_window_edge(window)
+            if target.zoe_should_charge:
+                force = FORCE_ON
+            elif window.car_connected:
+                # Paused in favour of the other car: must actually stop.
+                force = FORCE_OFF
+            else:
+                force = FORCE_NEUTRAL
+            # Stop one car before starting the other.
+            if not target.tesla_should_charge:
+                await self._apply_tesla_charging(False)
+            await self._apply_zoe_force(force)
+            if target.tesla_should_charge:
+                await self._apply_tesla_charging(True)
+        else:
+            await self._apply_zoe_force(FORCE_NEUTRAL)
+            await self._apply_tesla_charging(False)
+        await self._async_save()
+
+    async def _apply_zoe_force(self, force: str) -> None:
+        if self._zoe_controller is not None and self._zoe_controller.force_off_active:
+            # The charge limit has priority and owns frc while it holds the
+            # car stopped. Once it lets go, async_frc_overridden() brings us
+            # back here.
+            self._zoe_applied = FORCE_NEUTRAL
             return
-        self._zoe_charging = should_charge
-        if not self.enabled:
+        if force == self._zoe_applied:
             return
         try:
-            if should_charge:
+            if force == FORCE_ON:
                 await self._goe.force_charging_on()
-            elif stop_mode == "neutral":
-                await self._goe.release()
-            else:
+            elif force == FORCE_OFF:
                 await self._goe.stop_charging()
+            else:
+                await self._goe.release()
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning(
                 "Konnte Guenstigstrom-Laden (%s) nicht umschalten: %s", self.zoe_car_label, exc
             )
+            self._command_failed = True
+            return
+        self._zoe_applied = force
         if self._on_frc_changed:
             await self._on_frc_changed()
 
     async def _apply_tesla_charging(self, should_charge: bool) -> None:
-        if should_charge == self._tesla_charging:
+        if should_charge == self._tesla_charging or self._tesla_controller is None:
             return
-        self._tesla_charging = should_charge
-        if self.enabled and self._tesla_controller is not None:
-            await self._tesla_controller.async_force_charge(should_charge)
-
-    async def _apply_car_charging(self, result: CarChargeResult, *, zoe_stop_mode: str = "off") -> None:
-        await self._apply_zoe_charging(result.zoe_should_charge, stop_mode=zoe_stop_mode)
-        await self._apply_tesla_charging(result.tesla_should_charge)
+        if await self._tesla_controller.async_force_charge(should_charge):
+            self._tesla_charging = should_charge
+        else:
+            self._command_failed = True
 
     async def _set_goe_pv_switch(self, on: bool) -> None:
         try:
@@ -461,21 +574,23 @@ class CheapGridChargingController:
             )
 
     async def _async_resync(self) -> None:
-        """Applies whatever should currently be true given today's already-
-        latched decision and the live price/car/Powerwall state, as if a
-        window edge just happened - used at startup, when (re-)enabling,
-        or on a manual test, not on every price tick (that would fight the
-        SoC-limit stop)."""
+        """Applies today's decision and the live price/car/Powerwall state."""
         now_cheap = is_cheap_now(self._read_price_input())
-        rollover_action = decide_daily_rollover(
-            DailyRolloverInput(was_suppressing=self._suppressing, low_solar_today=self._today_low_solar)
+        if now_cheap is not None:
+            self._was_cheap = now_cheap
+        await self._apply_rollover_action(
+            decide_daily_rollover(
+                DailyRolloverInput(
+                    was_suppressing=self._suppressing, low_solar_today=self._today_low_solar
+                )
+            )
         )
-        await self._apply_rollover_action(rollover_action)
-        edge_result = decide_window_edge(self._window_edge_input(entering=bool(now_cheap), leaving=False))
-        if edge_result is not None:
-            await self._apply_car_charging(edge_result, zoe_stop_mode="off")
-        self._was_cheap = now_cheap
-        self._powerwall_was_charging = self._read_powerwall_charging()
+        if self._was_cheap is None:
+            # Price not known yet (still starting up) - a charge that was
+            # being forced before the restart simply continues until it is.
+            await self._async_save()
+            return
+        await self._reconcile()
 
     def _refresh_status(self) -> None:
         self.status_text = status_text(
@@ -487,11 +602,13 @@ class CheapGridChargingController:
             car_connected=self._read_car_connected(),
             tesla_configured=self._tesla_configured(),
             zoe_charging=self._zoe_charging,
-            tesla_charging=self._tesla_charging,
+            tesla_charging=bool(self._tesla_charging),
             powerwall_charging=self._read_powerwall_charging(),
             zoe_car_label=self.zoe_car_label,
             tesla_car_label=self.tesla_car_label,
         )
+        if self._command_failed:
+            self.status_text += " - Befehl fehlgeschlagen, versuche es weiter"
         async_dispatcher_send(self.hass, self.signal)
 
     # --- entity-facing API ----------------------------------------------
@@ -510,11 +627,10 @@ class CheapGridChargingController:
 
     async def async_set_car_priority(self, value: str) -> None:
         self.car_priority = value
-        if self._configured and self.enabled and self._today_low_solar and bool(self._was_cheap):
-            edge_result = decide_window_edge(self._window_edge_input(entering=True, leaving=False))
-            if edge_result is not None:
-                await self._apply_car_charging(edge_result, zoe_stop_mode="off")
-        self._refresh_status()
+        if self._configured:
+            await self._async_handle_reconcile()
+        else:
+            self._refresh_status()
 
     async def async_set_enabled(self, value: bool) -> None:
         if not self._configured:
@@ -523,26 +639,24 @@ class CheapGridChargingController:
             async_dispatcher_send(self.hass, self.signal)
             return
 
-        was_enabled = self.enabled
-        if not value and was_enabled:
-            # Hand control back immediately rather than leaving the go-e
-            # mid-forced-charge or the PV switch off with nothing left to
-            # ever turn it back on. This must run *before* `self.enabled`
-            # is flipped off, since _apply_zoe_charging/_apply_rollover_
-            # action only perform their actual go-e/switch calls while
-            # `self.enabled` is still true.
-            if self._zoe_charging:
-                await self._apply_zoe_charging(False, stop_mode="neutral")
-            if self._tesla_charging:
-                # Don't force the Tesla off - EXIT_LOW_SOLAR_DAY below hands
-                # control back to its own logic via async_evaluate() instead.
+        async with self._lock:
+            if not value and self.enabled:
+                # Hand control back immediately rather than leaving the go-e
+                # mid-forced-charge or the PV switch off with nothing left to
+                # ever turn it back on. The switch/suppression part only acts
+                # while `self.enabled` is still true. The Tesla is not forced
+                # off: its own logic takes over again.
                 self._tesla_charging = False
-            if self._suppressing:
-                await self._apply_rollover_action(ACTION_EXIT_LOW_SOLAR_DAY)
-        self.enabled = value
-        if value and not was_enabled:
-            await self._async_resync()
-        self._refresh_status()
+                if self._suppressing:
+                    await self._apply_rollover_action(ACTION_EXIT_LOW_SOLAR_DAY)
+                self.enabled = False
+                await self._reconcile()
+            elif value and not self.enabled:
+                self.enabled = True
+                # The switch-off for the day was skipped while disabled.
+                self._suppressing = False
+                await self._async_resync()
+            self._refresh_status()
 
     async def async_manual_test(self) -> None:
         """Re-samples the forecast right now (instead of waiting for the
@@ -551,6 +665,7 @@ class CheapGridChargingController:
         the schedule."""
         if not self._configured:
             return
-        self._resample_forecast_now()
-        await self._async_resync()
-        self._refresh_status()
+        async with self._lock:
+            self._sample_forecast(today=True, next_day=True)
+            await self._async_resync()
+            self._refresh_status()
