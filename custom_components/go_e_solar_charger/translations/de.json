@@ -53,7 +53,9 @@
         "data": {
           "tesla_car_name": "Name dieses Fahrzeugs (frei waehlbar, z. B. \"Model 3\")",
           "tesla_switch_entity_id": "Schalter: Laden des Fahrzeugs (z. B. switch.tesla_aufladung)",
-          "tesla_grid_release_threshold_w": "Laden trotzdem freigeben ab Einspeisung (W)"
+          "tesla_grid_release_threshold_w": "Laden trotzdem freigeben ab Einspeisung (W)",
+          "load_other_power_entity_ids": "Lastverteilung: Leistung der anderen Wallboxen (z. B. beide Tesla Wall Connector)",
+          "load_other_amp_entity_id": "Lastverteilung: Ladestrom des Tesla in A (z. B. number.tesla_charging_amps)"
         }
       }
     }
@@ -107,7 +109,9 @@
         "data": {
           "tesla_car_name": "Name dieses Fahrzeugs (frei waehlbar, z. B. \"Model 3\")",
           "tesla_switch_entity_id": "Schalter: Laden des Fahrzeugs (z. B. switch.tesla_aufladung)",
-          "tesla_grid_release_threshold_w": "Laden trotzdem freigeben ab Einspeisung (W)"
+          "tesla_grid_release_threshold_w": "Laden trotzdem freigeben ab Einspeisung (W)",
+          "load_other_power_entity_ids": "Lastverteilung: Leistung der anderen Wallboxen (z. B. beide Tesla Wall Connector)",
+          "load_other_amp_entity_id": "Lastverteilung: Ladestrom des Tesla in A (z. B. number.tesla_charging_amps)"
         }
       }
     }

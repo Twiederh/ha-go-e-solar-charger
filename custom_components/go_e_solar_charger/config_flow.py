@@ -19,6 +19,8 @@ from .const import (
     CONF_PV_GRID_ENTITY,
     CONF_PV_SOC_ENTITY,
     CONF_PV_SOLAR_ENTITY,
+    CONF_LOAD_OTHER_AMP_ENTITY,
+    CONF_LOAD_OTHER_POWER_ENTITIES,
     CONF_TESLA_CAR_NAME,
     CONF_TESLA_GRID_RELEASE_THRESHOLD,
     CONF_TESLA_SWITCH_ENTITY,
@@ -261,6 +263,14 @@ def _tesla_schema(defaults: dict) -> vol.Schema:
                     unit_of_measurement="W",
                 )
             ),
+            _optional_entity(CONF_LOAD_OTHER_POWER_ENTITIES, defaults): selector.EntitySelector(
+                selector.EntitySelectorConfig(
+                    domain="sensor", device_class="power", multiple=True
+                )
+            ),
+            _optional_entity(CONF_LOAD_OTHER_AMP_ENTITY, defaults): selector.EntitySelector(
+                selector.EntitySelectorConfig(domain="number")
+            ),
         }
     )
 
@@ -275,8 +285,10 @@ def _normalize(data: dict) -> dict:
         CONF_CHEAP_PRICE_ENTITY,
         CONF_CHEAP_GOE_PV_SWITCH_ENTITY,
         CONF_TESLA_SWITCH_ENTITY,
+        CONF_LOAD_OTHER_AMP_ENTITY,
     ):
         data[key] = data.get(key) or None
+    data[CONF_LOAD_OTHER_POWER_ENTITIES] = data.get(CONF_LOAD_OTHER_POWER_ENTITIES) or []
     if not data.get(CONF_GOE_API_KEY):
         data[CONF_GOE_API_KEY] = ""
     # Free-text car names - blank (or whitespace-only) falls back to the

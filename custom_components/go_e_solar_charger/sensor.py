@@ -1,5 +1,6 @@
 from homeassistant.components.sensor import SensorEntity
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import MATCH_ALL
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -7,6 +8,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .cheap_controller import CheapGridChargingController
 from .const import DOMAIN
 from .entity import device_info
+from .load_controller import LoadController
 from .pv_controller import PvSurplusController
 from .pv_direct_controller import PvDirectController
 from .tesla_controller import TeslaChargingController
@@ -24,6 +26,7 @@ async def async_setup_entry(
             PvDirectStatusSensor(controllers["pv_direct"], entry),
             CheapStatusSensor(controllers["cheap"], entry),
             TeslaStatusSensor(controllers["tesla"], entry),
+            LoadStatusSensor(controllers["load"], entry),
         ]
     )
 
@@ -184,6 +187,37 @@ class PvDirectStatusSensor(SensorEntity):
             "gelesener_goe_ladezustand": computed.get("goe_car_state"),
             "echte_ladeleistung_w": computed.get("actual_car_draw_w"),
         }
+
+    async def async_added_to_hass(self) -> None:
+        self.async_on_remove(
+            async_dispatcher_connect(self.hass, self._controller.signal, self._handle_update)
+        )
+
+    @callback
+    def _handle_update(self) -> None:
+        self.async_write_ha_state()
+
+
+class LoadStatusSensor(SensorEntity):
+    _attr_has_entity_name = True
+    _attr_name = "Lastverteilung Status"
+    # The readings are recorded by their own sensors already.
+    _unrecorded_attributes = frozenset({MATCH_ALL})
+    _attr_icon = "mdi:scale-balance"
+    _attr_should_poll = False
+
+    def __init__(self, controller: LoadController, entry: ConfigEntry) -> None:
+        self._controller = controller
+        self._attr_unique_id = f"{entry.entry_id}_load_status"
+        self._attr_device_info = device_info(entry)
+
+    @property
+    def native_value(self) -> str:
+        return self._controller.status_text
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        return dict(self._controller.last_values)
 
     async def async_added_to_hass(self) -> None:
         self.async_on_remove(

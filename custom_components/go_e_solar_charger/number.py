@@ -10,6 +10,9 @@ from .const import (
     MAX_CHEAP_FORECAST_THRESHOLD,
     MAX_CHEAP_POWERWALL_CHARGE_THRESHOLD,
     MAX_CHEAP_PRICE_THRESHOLD,
+    MAX_LOAD_LIMIT_AMP,
+    MAX_LOAD_PHASE_MARGIN_AMP,
+    MAX_LOAD_SHARE_AMP,
     MAX_PV_DIRECT_MAX_AMP,
     MAX_PV_EXPORT_OVERRIDE_THRESHOLD,
     MAX_PV_THRESHOLD,
@@ -25,6 +28,7 @@ from .const import (
     MIN_ZOE_LIMIT,
 )
 from .entity import device_info
+from .load_controller import LoadController
 from .pv_controller import PvSurplusController
 from .pv_direct_controller import PvDirectController
 from .tesla_controller import TeslaChargingController
@@ -45,6 +49,22 @@ async def async_setup_entry(
             CheapPriceThresholdNumber(controllers["cheap"], entry),
             CheapPowerwallChargeThresholdNumber(controllers["cheap"], entry),
             TeslaGridReleaseThresholdNumber(controllers["tesla"], entry),
+            LoadNumber(
+                controllers["load"], entry, "limit_amp", "Hausanschluss je Phase",
+                MAX_LOAD_LIMIT_AMP, "mdi:fuse",
+            ),
+            LoadNumber(
+                controllers["load"], entry, "phase_margin_amp", "Lastverteilung Phasenreserve",
+                MAX_LOAD_PHASE_MARGIN_AMP, "mdi:sine-wave",
+            ),
+            LoadNumber(
+                controllers["load"], entry, "goe_share_amp", "Lastverteilung Anteil go-e",
+                MAX_LOAD_SHARE_AMP, "mdi:ev-station", minimum=6,
+            ),
+            LoadNumber(
+                controllers["load"], entry, "other_share_amp", "Lastverteilung Anteil Tesla",
+                MAX_LOAD_SHARE_AMP, "mdi:ev-station", minimum=6,
+            ),
         ]
     )
 
@@ -319,3 +339,51 @@ class TeslaGridReleaseThresholdNumber(NumberEntity, RestoreEntity):
         self._attr_native_value = value
         self.async_write_ha_state()
         await self._controller.async_set_grid_release_threshold(value)
+
+
+class LoadNumber(NumberEntity, RestoreEntity):
+    """One setting of the load balancing feature, `key` being the
+    controller's attribute."""
+
+    _attr_has_entity_name = True
+    _attr_native_step = 1
+    _attr_native_unit_of_measurement = "A"
+    _attr_mode = NumberMode.BOX
+
+    def __init__(
+        self,
+        controller: LoadController,
+        entry: ConfigEntry,
+        key: str,
+        name: str,
+        maximum: int,
+        icon: str,
+        minimum: int = 0,
+    ) -> None:
+        self._controller = controller
+        self._key = key
+        self._attr_unique_id = f"{entry.entry_id}_load_{key}"
+        self._attr_name = name
+        self._attr_native_min_value = minimum
+        self._attr_native_max_value = maximum
+        self._attr_icon = icon
+        self._attr_native_value = getattr(controller, key)
+        self._attr_device_info = device_info(entry)
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        last_state = await self.async_get_last_state()
+        if last_state is None:
+            return
+        try:
+            value = float(last_state.state)
+        except ValueError:
+            return
+        self._attr_native_value = value
+        setattr(self._controller, self._key, value)
+
+    async def async_set_native_value(self, value: float) -> None:
+        self._attr_native_value = value
+        self.async_write_ha_state()
+        setattr(self._controller, self._key, value)
+        await self._controller.async_evaluate()

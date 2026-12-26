@@ -1,6 +1,6 @@
 # go-e Solar Charger (Home Assistant Integration)
 
-Native Home-Assistant-Integration mit vier unabhaengigen Funktionen rund um
+Native Home-Assistant-Integration mit fuenf Funktionen rund um
 den go-e Charger:
 
 1. **Auto Ladelimit** - stoppt den go-e, sobald das Elektroauto eine
@@ -20,6 +20,8 @@ den go-e Charger:
    zweiten Fahrzeugs mit eigener Ladeloesung ueber einen einfachen
    Schalter, abhaengig vom Akkustand der Powerwall (und, im
    Guenstigstrom-Fenster, von Funktion 3 mit gesteuert).
+5. **Lastverteilung** (ab Werk aus) - laden beide Autos zugleich, teilen sie
+   sich den Strom; bei genug PV-Ueberschuss bekommen beide mehr.
 
 Auto, Powerwall und go-e sind bereits als Sensoren in Home Assistant
 integriert - diese Integration liest nur davon. Alle Befehle an den go-e
@@ -269,6 +271,23 @@ Bestehende Installationen ohne das neue Konfigurationsfeld
 Feature startet inaktiv mit dem Status "Nicht konfiguriert - bitte unter
 'Konfigurieren' den Tesla-Lade-Schalter angeben." und wird erst nach
 einem Durchlauf durch "Konfigurieren" aktiv.
+
+### Lastverteilung (ab Werk aus)
+
+- `switch.<name>_lastverteilung_aktiviert` - schaltet die Funktion ein. Beim
+  Ausschalten bekommen go-e und Tesla ihren vorherigen Strom zurueck.
+- `number.<name>_lastverteilung_anteil_go_e` / `..._anteil_tesla` - Strom,
+  wenn beide laden (Standard 10 A und 8 A, zusammen 12,4 kW dreiphasig).
+- `number.<name>_hausanschluss_je_phase` - Absicherung in A. 0 = nicht
+  eingetragen, dann wird der Hausanschluss nicht beruecksichtigt.
+- `number.<name>_lastverteilung_phasenreserve` - Zuschlag fuer ungleich
+  belastete Phasen (Standard 10 A), gilt nur mit eingetragenem Hausanschluss.
+- `sensor.<name>_lastverteilung_status` - Klartext, Messwerte als Attribute
+  (hoechstens einmal je Minute aufgefrischt, nicht aufgezeichnet).
+
+Einrichtung: unter "Konfigurieren" im Schritt "Tesla-Ladesteuerung" die
+Leistungssensoren der anderen Wallboxen und den Ladestrom des Tesla
+(`number`-Entity in A) angeben.
 
 ## Funktionsweise
 
@@ -664,6 +683,36 @@ Wiederholung) bleibt im Code erhalten (`tesla_logic.py`,
 falls spaeter ein besserer Ansatz gefunden wird (z. B. beim Tesla selbst
 erfragen, ob er tatsaechlich laedt, statt den Schalter blind erneut zu
 setzen).
+
+### Lastverteilung
+
+Dieselben Regeln wie die Automation "Power Sharing":
+
+- Laedt nur ein Auto, darf es bis 16 A.
+- Laden beide, bekommt jedes seinen Anteil. Deckt der PV-Ueberschuss mehr als
+  die Summe der Anteile, steigen beide im selben Verhaeltnis bis je 16 A.
+  Entladung des Hausakkus zaehlt nicht als Ueberschuss.
+- Mit eingetragenem Hausanschluss begrenzt dieser alles. Reicht es nicht fuer
+  beide, haelt die go-e an, der Tesla laedt gedrosselt weiter.
+- Gesenkt wird sofort, erhoeht erst nach 60 s, wieder gestartet nach 120 s.
+
+Die uebrigen Funktionen arbeiten unveraendert weiter. Ihre Befehle an die go-e
+werden gemerkt und nur so weit durchgelassen, wie gerade erlaubt ist. Ein im
+Auto niedriger gewaehlter Ladestrom bleibt unberuehrt.
+
+**Vor dem Einschalten die Automation "Power Sharing" ausschalten**, sonst
+setzen beide abwechselnd andere Werte.
+
+Grenzen: Das ist kein Ersatz fuer Sicherungen oder ein zugelassenes
+Lastmanagement. Messwerte kommen nur etwa alle 10 s, Befehle koennen verloren
+gehen, und ohne laufendes Home Assistant wird nichts begrenzt. Die
+Netzleistung ist nur als Summe bekannt, eine einzelne Phase kann staerker
+belastet sein. Beginnt der Tesla, waehrend die go-e laedt, liegt die Summe
+kurz ueber der Grenze. Gerechnet wird dreiphasig. Die Wechselrichter werden
+nicht gesteuert. An echter Hardware noch nicht erprobt.
+
+`tools/trockenlauf.py` rechnet die Verteilung mit den aktuellen Werten durch,
+ohne etwas zu senden.
 
 ## Getestet, aber nicht an echter Hardware
 

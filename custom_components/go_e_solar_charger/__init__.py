@@ -33,6 +33,11 @@ Four independent features, one go-e Charger, one device in the HA UI:
   its own lower grid-export override - see tesla_controller.py /
   tesla_logic.py. Does not talk to go-e at all.
 
+- Load balancing (off by default): sits in front of all of the above and
+  limits the go-e and, optionally, a second car: fixed shares while both
+  charge, more if PV covers it, never more than the house connection. See load_controller.py /
+  load_logic.py and goe_client.py's LoadGate.
+
 Configured for an entry created before the cheap-grid or Tesla features
 existed, those controllers simply stay inert ("not configured") until the
 entry is reconfigured with their new fields - they never crash setup for
@@ -43,6 +48,7 @@ from homeassistant.core import HomeAssistant
 
 from .cheap_controller import CheapGridChargingController, cheap_store
 from .const import DOMAIN, PLATFORMS
+from .load_controller import LoadController, async_release_on_remove
 from .pv_controller import PvSurplusController
 from .pv_direct_controller import PvDirectController
 from .tesla_controller import TeslaChargingController
@@ -75,7 +81,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     pv_controller.set_suppressor(cheap_controller)
     pv_direct_controller.set_suppressor(cheap_controller)
     tesla_controller.set_suppressor(cheap_controller)
+    load_controller = LoadController(hass, entry)
+    # Before anything else can send a command: a limit that was in force
+    # before a restart still is.
+    await load_controller.async_load()
+    for controller in (zoe_controller, pv_controller, pv_direct_controller, cheap_controller):
+        controller._goe.gate = load_controller.gate
     hass.data[DOMAIN][entry.entry_id] = {
+        "load": load_controller,
         "zoe": zoe_controller,
         "pv": pv_controller,
         "pv_direct": pv_direct_controller,
@@ -93,6 +106,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await pv_direct_controller.async_setup()
     await cheap_controller.async_setup()
     await tesla_controller.async_setup()
+    await load_controller.async_setup()
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
     return True
 
@@ -106,11 +120,13 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         controllers["pv_direct"].async_unload()
         controllers["cheap"].async_unload()
         controllers["tesla"].async_unload()
+        controllers["load"].async_unload()
     return unload_ok
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     await cheap_store(hass, entry.entry_id).async_remove()
+    await async_release_on_remove(hass, entry)
 
 
 async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:

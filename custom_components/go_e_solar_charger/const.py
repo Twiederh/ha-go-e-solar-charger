@@ -193,8 +193,34 @@ FRC_NEUTRAL = 0  # let go-e's own charging logic decide
 FRC_OFF = 1  # force charging off, regardless of what the normal logic wants
 FRC_ON = 2  # force charging on, regardless of PV surplus or amp settings
 
+# --- Load balancing (load_controller.py): limits what the other features may
+# draw through the go-e. Off by default. ---
+CONF_LOAD_OTHER_AMP_ENTITY = "load_other_amp_entity_id"
+CONF_LOAD_OTHER_POWER_ENTITIES = "load_other_power_entity_ids"
+MAX_LOAD_LIMIT_AMP = 125
+DEFAULT_LOAD_LIMIT_AMP = 0  # 0 = not entered, connection limit inactive
+MAX_LOAD_PHASE_MARGIN_AMP = 63
+DEFAULT_LOAD_PHASE_MARGIN_AMP = 10
+LOAD_INTERVAL_SECONDS = 10
+# Shares while both cars charge (10 A + 8 A on three phases = 12.4 kW).
+DEFAULT_LOAD_GOE_SHARE_AMP = 10
+DEFAULT_LOAD_OTHER_SHARE_AMP = 8
+MAX_LOAD_SHARE_AMP = 16
+# A wallbox counts as charging above this (standby is a few Watts).
+LOAD_CHARGING_W = 500
+# Lowering and stopping happen at once, the way back up is slow so that the
+# charger (and its contactor) doesn't follow every cloud or kettle.
+LOAD_RAISE_DELAY_SECONDS = 60
+LOAD_RESUME_DELAY_SECONDS = 120
+LOAD_OVERDRAW_SECONDS = 30
+LOAD_RESEND_SECONDS = 30
+# Readings change on every tick. Without a new decision they are shown (and
+# written to the database) only this often.
+LOAD_REFRESH_SECONDS = 60
+
 PLATFORMS = ["number", "switch", "sensor", "button", "select"]
 
+SIGNAL_LOAD_STATUS_UPDATE = f"{DOMAIN}_load_status_update"
 SIGNAL_ZOE_STATUS_UPDATE = f"{DOMAIN}_zoe_status_update"
 SIGNAL_PV_STATUS_UPDATE = f"{DOMAIN}_pv_status_update"
 SIGNAL_PV_DIRECT_STATUS_UPDATE = f"{DOMAIN}_pv_direct_status_update"
